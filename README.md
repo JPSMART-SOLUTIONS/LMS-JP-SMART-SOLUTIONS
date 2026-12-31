@@ -169,3 +169,4 @@ WHERE email = 'your-email@company.com';
 - **Phone:** +234 906 737 4854
 - **WhatsApp:** 2349067374854
 - **Email:** info@jpsmartsolutions.com / support@jpsmartsolutions.com
+<!-- Sentry DSN configured 2026-12-31 -->
