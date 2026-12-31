@@ -60,6 +60,14 @@ const MAINTENANCE_CACHE_TTL_MS = 30_000;
  * the app renders itself (JSON-LD, the Paystack loader) read it from
  * headers() / the document element.
  *
+ * The CSP must ALSO be set on the *request* headers, not only on the
+ * response: Next.js reads the nonce from the request
+ * Content-Security-Policy header to stamp its own inline scripts.
+ * Response-only CSP leaves those scripts unstamped and the browser
+ * blocks them (the blank-page bug). Every pass-through and rewrite
+ * below therefore carries both x-nonce and Content-Security-Policy
+ * on its request headers.
+ *
  * Hosts the app actually loads, verified from the code — add a host here
  * BEFORE introducing any new third-party embed, font, or script:
  * - Supabase (API/Auth/Storage): wloxgtyqwktyksgqiitu.supabase.co
@@ -115,9 +123,11 @@ function buildContentSecurityPolicy(nonce: string, pathname: string): string {
 
 export async function updateSession(request: NextRequest) {
   // One nonce per request. It goes into the CSP response header and into
-  // the request headers as x-nonce, so Next.js applies it to the inline
-  // scripts it renders and server components can read it for the scripts
-  // they render themselves.
+  // the request headers as x-nonce AND as the request
+  // Content-Security-Policy header (Next.js stamps its inline scripts
+  // from the request CSP; x-nonce alone is not enough), so Next.js
+  // applies it to the inline scripts it renders and server components
+  // can read it for the scripts they render themselves.
   const nonce = crypto.randomUUID();
   const cspHeader = buildContentSecurityPolicy(nonce, request.nextUrl.pathname);
 
@@ -127,6 +137,7 @@ export async function updateSession(request: NextRequest) {
   const nextResponse = () => {
     const headers = new Headers(request.headers);
     headers.set('x-nonce', nonce);
+    headers.set('Content-Security-Policy', cspHeader);
     const response = NextResponse.next({ request: { headers } });
     response.headers.set('Content-Security-Policy', cspHeader);
     return response;
@@ -191,6 +202,39 @@ export async function updateSession(request: NextRequest) {
 
   const { pathname } = request.nextUrl;
 
+  // Admin hiding: /admin, everything under it, and the admin API must
+  // not reveal that they exist to anyone who is not staff. Unauthenticated
+  // visitors and signed-in non-admin users get the generic 404 (the same
+  // rewrite the course 404 below uses), never a login redirect or a
+  // bounce to the student dashboard. Signed-in staff pass through to the
+  // existing app-session and MFA gates unchanged, so staff bookmarks keep
+  // working once they have signed in through the staff entry.
+  const isAdminPath =
+    pathname === '/admin' ||
+    pathname.startsWith('/admin/') ||
+    pathname === '/api/admin' ||
+    pathname.startsWith('/api/admin/');
+  const adminNotFoundResponse = () => {
+    const headers = new Headers(request.headers);
+    headers.set('x-nonce', nonce);
+    headers.set('Content-Security-Policy', privateCspHeader);
+    const notFoundUrl = request.nextUrl.clone();
+    notFoundUrl.pathname = '/__not-found__';
+    const response = NextResponse.rewrite(notFoundUrl, {
+      request: { headers },
+      status: 404,
+    });
+    // Carry over any session cookies refreshed above.
+    for (const cookie of supabaseResponse.cookies.getAll()) {
+      response.cookies.set(cookie);
+    }
+    return withPrivateCsp(response);
+  };
+
+  if (!user && isAdminPath) {
+    return adminNotFoundResponse();
+  }
+
   const isProtected = PROTECTED_PREFIXES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
   if (!user && isProtected) {
     const url = request.nextUrl.clone();
@@ -224,6 +268,16 @@ export async function updateSession(request: NextRequest) {
       return withCsp(response);
     }
     profileRole = profile?.role;
+  }
+
+  // Admin hiding for signed-in non-staff (see isAdminPath above). This
+  // runs before the app-session, MFA and maintenance checks so a student
+  // or instructor probing /admin or /api/admin/* gets the generic 404
+  // rather than a redirect that confirms the route exists (or a sign-out
+  // for a missing app-session cookie). Staff continue into those gates
+  // exactly as before.
+  if (user && isAdminPath && profileRole !== 'admin' && profileRole !== 'super_admin') {
+    return adminNotFoundResponse();
   }
 
   // Batch 9B: app-session idle/absolute/revocation + staff MFA (AAL2) gate.
@@ -310,6 +364,7 @@ export async function updateSession(request: NextRequest) {
 
       const headers = new Headers(request.headers);
       headers.set('x-nonce', nonce);
+      headers.set('Content-Security-Policy', privateCspHeader);
       const maintenanceUrl = request.nextUrl.clone();
       maintenanceUrl.pathname = '/maintenance';
       const maintenanceRes = NextResponse.rewrite(maintenanceUrl, {
@@ -328,9 +383,10 @@ export async function updateSession(request: NextRequest) {
     const role = profileRole;
 
     if (pathname.startsWith('/admin') && role !== 'admin' && role !== 'super_admin') {
-      const url = request.nextUrl.clone();
-      url.pathname = '/student/dashboard';
-      return withCsp(NextResponse.redirect(url));
+      // Generic 404, not a redirect: do not confirm /admin exists to
+      // non-staff. (Segment-exact admin paths already returned above;
+      // this also covers prefix lookalikes the old guard matched.)
+      return adminNotFoundResponse();
     }
 
     if (
@@ -374,7 +430,12 @@ export async function updateSession(request: NextRequest) {
       // (it carries the RSC marker on client-side navigations).
       const notFoundUrl = request.nextUrl.clone();
       notFoundUrl.pathname = '/__not-found__';
-      const notFoundResponse = NextResponse.rewrite(notFoundUrl);
+      const headers = new Headers(request.headers);
+      headers.set('x-nonce', nonce);
+      headers.set('Content-Security-Policy', privateCspHeader);
+      const notFoundResponse = NextResponse.rewrite(notFoundUrl, {
+        request: { headers },
+      });
       // Carry over any session cookies refreshed above.
       for (const cookie of supabaseResponse.cookies.getAll()) {
         notFoundResponse.cookies.set(cookie);
